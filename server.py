@@ -11,7 +11,7 @@ DB = Path(os.getenv('DATABASE_PATH', str(BASE / 'neuro_garant.db')))
 BOT_TOKEN = os.getenv('BOT_TOKEN', '')
 DEV_MODE = os.getenv('DEV_MODE', '0') == '1'
 ADMIN_IDS = {x.strip() for x in os.getenv('ADMIN_IDS', '').split(',') if x.strip()}
-app = FastAPI(title='TRADE PLAZA API', version='2.0.0')
+app = FastAPI(title='NEURO TRADE API', version='2.1.0')
 app.mount('/static', StaticFiles(directory=BASE / 'webapp'), name='static')
 UPLOADS = BASE / 'webapp' / 'uploads'
 UPLOADS.mkdir(parents=True, exist_ok=True)
@@ -121,7 +121,11 @@ def is_admin(uid: str):
 
 @app.get('/')
 async def home():
-    return FileResponse(BASE / 'webapp' / 'index.html')
+    return FileResponse(BASE / 'webapp' / 'index.html', headers={'Cache-Control':'no-store, no-cache, must-revalidate, max-age=0','Pragma':'no-cache','Expires':'0'})
+
+@app.get('/api/health')
+async def health():
+    return {'ok': True, 'app': 'NEURO TRADE', 'version': '2.1.0'}
 
 @app.get('/api/me')
 async def me(request: Request):
