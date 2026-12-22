@@ -341,7 +341,7 @@ async def close_room(room_id:int,request:Request):
     with db() as con:
         cur=con.execute("UPDATE trade_rooms SET status='closed' WHERE id=? AND owner_id=?",(room_id,uid))
         if not cur.rowcount: raise HTTPException(404,'Комната не найдена или вы не владелец')
-    return {'ok':True}не найдено')
+    return {'ok':True}
         if l['owner_id']==u['id']: raise HTTPException(400,'Нельзя написать самому себе')
         con.execute('INSERT INTO messages(listing_id,sender_id,recipient_id,body) VALUES(?,?,?,?)',(payload.listing_id,u['id'],l['owner_id'],payload.body.strip()))
     return {'ok':True}
