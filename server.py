@@ -1,4 +1,4 @@
-import os, json, sqlite3, hmac, hashlib, urllib.parse, time
+import os, json, sqlite3, hmac, hashlib, urllib.parse, time, base64, secrets, mimetypes
 from pathlib import Path
 from typing import Optional
 from fastapi import FastAPI, HTTPException, Request
@@ -7,12 +7,14 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 BASE = Path(__file__).parent
-DB = BASE / 'neuro_garant.db'
+DB = Path(os.getenv('DATABASE_PATH', str(BASE / 'neuro_garant.db')))
 BOT_TOKEN = os.getenv('BOT_TOKEN', '')
-DEV_MODE = os.getenv('DEV_MODE', '1') == '1'
+DEV_MODE = os.getenv('DEV_MODE', '0') == '1'
 ADMIN_IDS = {x.strip() for x in os.getenv('ADMIN_IDS', '').split(',') if x.strip()}
-app = FastAPI(title='TRADE PLAZA X API', version='2.0.0')
+app = FastAPI(title='TRADE PLAZA API', version='2.0.0')
 app.mount('/static', StaticFiles(directory=BASE / 'webapp'), name='static')
+UPLOADS = BASE / 'webapp' / 'uploads'
+UPLOADS.mkdir(parents=True, exist_ok=True)
 
 
 def db():
@@ -25,176 +27,321 @@ def db():
 def init_db():
     with db() as con:
         con.executescript('''
-        CREATE TABLE IF NOT EXISTS users(
-          user_id TEXT PRIMARY KEY, name TEXT NOT NULL, username TEXT DEFAULT '', bio TEXT DEFAULT '',
-          created_at TEXT DEFAULT CURRENT_TIMESTAMP, blocked INTEGER DEFAULT 0
+        CREATE TABLE IF NOT EXISTS users (
+          telegram_id TEXT PRIMARY KEY, first_name TEXT NOT NULL DEFAULT '',
+          username TEXT NOT NULL DEFAULT '', bio TEXT NOT NULL DEFAULT '',
+          created_at TEXT DEFAULT CURRENT_TIMESTAMP
         );
-        CREATE TABLE IF NOT EXISTS listings(
-          id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id TEXT NOT NULL, title TEXT NOT NULL,
-          description TEXT NOT NULL, category TEXT NOT NULL, price REAL NOT NULL,
-          currency TEXT NOT NULL DEFAULT 'RUB', status TEXT NOT NULL DEFAULT 'active',
-          created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-          FOREIGN KEY(owner_id) REFERENCES users(user_id)
+        CREATE TABLE IF NOT EXISTS listings (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id TEXT NOT NULL,
+          title TEXT NOT NULL, description TEXT NOT NULL, category TEXT NOT NULL,
+          price REAL NOT NULL CHECK(price >= 0), currency TEXT NOT NULL DEFAULT 'EUR',
+          status TEXT NOT NULL DEFAULT 'active', created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+          updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+          FOREIGN KEY(owner_id) REFERENCES users(telegram_id)
         );
-        CREATE TABLE IF NOT EXISTS favorites(
-          user_id TEXT NOT NULL, listing_id INTEGER NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-          PRIMARY KEY(user_id, listing_id), FOREIGN KEY(listing_id) REFERENCES listings(id) ON DELETE CASCADE
+        CREATE TABLE IF NOT EXISTS orders (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, listing_id INTEGER NOT NULL,
+          buyer_id TEXT NOT NULL, seller_id TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'new', note TEXT NOT NULL DEFAULT '',
+          created_at TEXT DEFAULT CURRENT_TIMESTAMP, updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+          FOREIGN KEY(listing_id) REFERENCES listings(id),
+          FOREIGN KEY(buyer_id) REFERENCES users(telegram_id),
+          FOREIGN KEY(seller_id) REFERENCES users(telegram_id)
         );
-        CREATE TABLE IF NOT EXISTS messages(
-          id INTEGER PRIMARY KEY AUTOINCREMENT, listing_id INTEGER NOT NULL, sender_id TEXT NOT NULL,
-          recipient_id TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-          FOREIGN KEY(listing_id) REFERENCES listings(id) ON DELETE CASCADE
-        );
-        CREATE TABLE IF NOT EXISTS orders(
-          id INTEGER PRIMARY KEY AUTOINCREMENT, listing_id INTEGER NOT NULL, buyer_id TEXT NOT NULL,
-          seller_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'Новый запрос', created_at TEXT DEFAULT CURRENT_TIMESTAMP,
-          FOREIGN KEY(listing_id) REFERENCES listings(id)
-        );
-        CREATE TABLE IF NOT EXISTS support_tickets(
-          id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT NOT NULL, message TEXT NOT NULL,
-          status TEXT DEFAULT 'Открыто', created_at TEXT DEFAULT CURRENT_TIMESTAMP
-        );
-        CREATE INDEX IF NOT EXISTS idx_listings_status ON listings(status, id DESC);
-        CREATE INDEX IF NOT EXISTS idx_messages_pair ON messages(listing_id, sender_id, recipient_id, id);
+        CREATE INDEX IF NOT EXISTS idx_listings_status_category ON listings(status, category);
+        CREATE INDEX IF NOT EXISTS idx_orders_buyer ON orders(buyer_id);
+        CREATE INDEX IF NOT EXISTS idx_orders_seller ON orders(seller_id);
         ''')
+        cols = {r['name'] for r in con.execute('PRAGMA table_info(listings)').fetchall()}
+        if 'images' not in cols: con.execute("ALTER TABLE listings ADD COLUMN images TEXT NOT NULL DEFAULT '[]'")
+        con.executescript('''
+        CREATE TABLE IF NOT EXISTS trade_rooms(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT UNIQUE NOT NULL,
+          owner_id TEXT NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'open', created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+          FOREIGN KEY(owner_id) REFERENCES users(telegram_id)
+        );
+        CREATE TABLE IF NOT EXISTS room_members(
+          room_id INTEGER NOT NULL, user_id TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'member',
+          joined_at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(room_id,user_id),
+          FOREIGN KEY(room_id) REFERENCES trade_rooms(id) ON DELETE CASCADE,
+          FOREIGN KEY(user_id) REFERENCES users(telegram_id)
+        );
+        CREATE TABLE IF NOT EXISTS room_messages(
+          id INTEGER PRIMARY KEY AUTOINCREMENT, room_id INTEGER NOT NULL, user_id TEXT NOT NULL,
+          body TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+          FOREIGN KEY(room_id) REFERENCES trade_rooms(id) ON DELETE CASCADE,
+          FOREIGN KEY(user_id) REFERENCES users(telegram_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_rooms_status ON trade_rooms(status,id DESC);
+        ''')
+
 init_db()
 
 
 def verify_init_data(init_data: str):
     if DEV_MODE and not init_data:
-        return {'id': 10001, 'first_name': 'Демо-пользователь', 'username': 'demo_user'}
+        return {'id': 10001, 'first_name': 'Тестовый пользователь', 'username': 'demo_user'}
     if not BOT_TOKEN or not init_data:
-        raise HTTPException(401, 'Открой приложение через Telegram')
+        raise HTTPException(401, 'Откройте приложение через Telegram')
     try:
         pairs = dict(urllib.parse.parse_qsl(init_data, keep_blank_values=True))
         received_hash = pairs.pop('hash')
         auth_date = int(pairs.get('auth_date', '0'))
-        if time.time() - auth_date > 86400 or auth_date > time.time() + 60:
-            raise ValueError('expired')
-        data_check = '\n'.join(f'{k}={v}' for k, v in sorted(pairs.items()))
+        if auth_date > time.time() + 60 or time.time() - auth_date > 86400:
+            raise ValueError('expired initData')
+        check = '\n'.join(f'{k}={v}' for k, v in sorted(pairs.items()))
         secret = hmac.new(b'WebAppData', BOT_TOKEN.encode(), hashlib.sha256).digest()
-        expected = hmac.new(secret, data_check.encode(), hashlib.sha256).hexdigest()
+        expected = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
         if not hmac.compare_digest(expected, received_hash):
-            raise ValueError('bad hash')
-        return json.loads(pairs['user'])
+            raise ValueError('bad signature')
+        user = json.loads(pairs['user'])
+        if not user.get('id'):
+            raise ValueError('missing user')
+        return user
     except Exception:
-        raise HTTPException(401, 'Не удалось проверить Telegram-пользователя')
+        raise HTTPException(401, 'Проверка Telegram initData не пройдена')
 
 
 async def current_user(request: Request):
     user = verify_init_data(request.headers.get('X-Telegram-Init-Data', ''))
     uid = str(user['id'])
-    name = (user.get('first_name') or 'Пользователь')[:80]
-    username = (user.get('username') or '')[:80]
     with db() as con:
-        con.execute('INSERT INTO users(user_id,name,username) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET name=excluded.name, username=excluded.username', (uid, name, username))
-        row = con.execute('SELECT blocked FROM users WHERE user_id=?', (uid,)).fetchone()
-        if row and row['blocked']:
-            raise HTTPException(403, 'Аккаунт ограничен администрацией')
-    user['id'] = uid
+        con.execute('''INSERT INTO users(telegram_id, first_name, username)
+          VALUES(?,?,?) ON CONFLICT(telegram_id) DO UPDATE SET
+          first_name=excluded.first_name, username=excluded.username''',
+          (uid, user.get('first_name', 'Пользователь'), user.get('username', '')))
     return user
 
 
-def is_admin(uid):
-    return str(uid) in ADMIN_IDS
+def is_admin(uid: str):
+    return uid in ADMIN_IDS
 
 
 @app.get('/')
 async def home():
     return FileResponse(BASE / 'webapp' / 'index.html')
 
-@app.get('/health')
-async def health():
-    return {'ok': True, 'app': 'TRADE PLAZA X', 'version': '2.0.0'}
-
 @app.get('/api/me')
 async def me(request: Request):
-    u = await current_user(request)
+    user = await current_user(request); uid = str(user['id'])
     with db() as con:
-        count = con.execute("SELECT COUNT(*) n FROM listings WHERE owner_id=? AND status='active'", (u['id'],)).fetchone()['n']
-        orders = con.execute('SELECT COUNT(*) n FROM orders WHERE buyer_id=? OR seller_id=?', (u['id'],u['id'])).fetchone()['n']
-        profile = con.execute('SELECT bio FROM users WHERE user_id=?', (u['id'],)).fetchone()
-    return {'id':u['id'],'name':u.get('first_name','Пользователь'),'username':u.get('username',''),'listings_count':count,'orders_count':orders,'bio':profile['bio'] if profile else '', 'admin':is_admin(u['id']), 'demo':DEV_MODE}
+        profile = con.execute('SELECT * FROM users WHERE telegram_id=?', (uid,)).fetchone()
+        listings = con.execute("SELECT COUNT(*) n FROM listings WHERE owner_id=? AND status='active'", (uid,)).fetchone()['n']
+        orders = con.execute('SELECT COUNT(*) n FROM orders WHERE buyer_id=? OR seller_id=?', (uid, uid)).fetchone()['n']
+    return {**dict(profile), 'is_admin': is_admin(uid), 'listings_count': listings, 'orders_count': orders, 'demo': DEV_MODE}
 
 class ProfileIn(BaseModel):
     bio: str = Field(default='', max_length=300)
 
-@app.put('/api/profile')
-async def update_profile(payload: ProfileIn, request: Request):
-    u=await current_user(request)
-    with db() as con: con.execute('UPDATE users SET bio=? WHERE user_id=?',(payload.bio.strip(),u['id']))
-    return {'ok':True}
+@app.patch('/api/me')
+async def update_me(payload: ProfileIn, request: Request):
+    user = await current_user(request); uid = str(user['id'])
+    with db() as con:
+        con.execute('UPDATE users SET bio=? WHERE telegram_id=?', (payload.bio.strip(), uid))
+    return {'ok': True}
 
 @app.get('/api/listings')
-async def listings(request: Request, q: str='', category: str='Все', sort: str='new'):
-    u=await current_user(request)
-    sql="SELECT l.*,u.name seller_name,u.username seller_username FROM listings l JOIN users u ON u.user_id=l.owner_id WHERE l.status='active'"
-    args=[]
-    if q.strip(): sql += ' AND (l.title LIKE ? OR l.description LIKE ?)'; args += [f'%{q.strip()}%',f'%{q.strip()}%']
-    if category and category!='Все': sql += ' AND l.category=?'; args.append(category)
-    sql += ' ORDER BY l.price ASC' if sort=='cheap' else (' ORDER BY l.price DESC' if sort=='expensive' else ' ORDER BY l.id DESC')
+async def get_listings(request: Request, q: str = '', category: str = 'Все'):
+    await current_user(request)
+    sql = "SELECT l.*, u.first_name AS seller_name, u.username AS seller_username FROM listings l JOIN users u ON u.telegram_id=l.owner_id WHERE l.status='active'"
+    args = []
+    if q.strip():
+        term = '%' + q.strip()[:80] + '%'
+        sql += ' AND (l.title LIKE ? OR l.description LIKE ?)'; args += [term, term]
+    if category and category != 'Все': sql += ' AND l.category=?'; args.append(category)
+    sql += ' ORDER BY l.id DESC LIMIT 100'
+    with db() as con: rows = con.execute(sql, args).fetchall()
+    return [dict(r, images=json.loads(r['images'] or '[]')) for r in rows]
+
+@app.get('/api/my/listings')
+async def my_listings(request: Request):
+    user = await current_user(request)
     with db() as con:
-        rows=con.execute(sql,args).fetchall()
-        favs={r['listing_id'] for r in con.execute('SELECT listing_id FROM favorites WHERE user_id=?',(u['id'],)).fetchall()}
-    return [dict(r, favorite=r['id'] in favs, mine=r['owner_id']==u['id']) for r in rows]
+        rows = con.execute('SELECT * FROM listings WHERE owner_id=? ORDER BY id DESC', (str(user['id']),)).fetchall()
+    return [dict(r, images=json.loads(r['images'] or '[]')) for r in rows]
 
 class ListingIn(BaseModel):
-    title: str=Field(min_length=3,max_length=90)
-    description: str=Field(min_length=5,max_length=1200)
-    category: str=Field(min_length=2,max_length=40)
-    price: float=Field(gt=0,le=100000000)
+    title: str = Field(min_length=3, max_length=80)
+    description: str = Field(min_length=5, max_length=1200)
+    category: str = Field(min_length=2, max_length=40)
+    price: float = Field(ge=0, le=1000000)
+    images: list[str] = Field(default_factory=list, max_length=5)
 
 @app.post('/api/listings')
 async def create_listing(payload: ListingIn, request: Request):
-    u=await current_user(request)
+    user = await current_user(request)
     with db() as con:
-        cur=con.execute('INSERT INTO listings(owner_id,title,description,category,price) VALUES(?,?,?,?,?)',(u['id'],payload.title.strip(),payload.description.strip(),payload.category,payload.price))
-    return {'ok':True,'id':cur.lastrowid}
+        cur = con.execute('INSERT INTO listings(owner_id,title,description,category,price,images) VALUES(?,?,?,?,?,?)',
+          (str(user['id']), payload.title.strip(), payload.description.strip(), payload.category.strip(), payload.price, json.dumps(payload.images[:5])))
+    return {'ok': True, 'id': cur.lastrowid}
 
-@app.put('/api/listings/{listing_id}')
-async def edit_listing(listing_id:int,payload:ListingIn,request:Request):
-    u=await current_user(request)
+@app.patch('/api/listings/{listing_id}')
+async def edit_listing(listing_id: int, payload: ListingIn, request: Request):
+    user = await current_user(request); uid = str(user['id'])
     with db() as con:
-        cur=con.execute("UPDATE listings SET title=?,description=?,category=?,price=? WHERE id=? AND owner_id=? AND status='active'",(payload.title.strip(),payload.description.strip(),payload.category,payload.price,listing_id,u['id']))
-        if not cur.rowcount: raise HTTPException(404,'Объявление не найдено')
-    return {'ok':True}
+        cur = con.execute('''UPDATE listings SET title=?,description=?,category=?,price=?,images=?,updated_at=CURRENT_TIMESTAMP
+          WHERE id=? AND owner_id=? AND status!='deleted' ''',
+          (payload.title.strip(), payload.description.strip(), payload.category.strip(), payload.price, json.dumps(payload.images[:5]), listing_id, uid))
+        if not cur.rowcount: raise HTTPException(404, 'Объявление не найдено')
+    return {'ok': True}
 
 @app.delete('/api/listings/{listing_id}')
-async def delete_listing(listing_id:int,request:Request):
-    u=await current_user(request)
+async def delete_listing(listing_id: int, request: Request):
+    user = await current_user(request)
     with db() as con:
-        cur=con.execute("UPDATE listings SET status='hidden' WHERE id=? AND owner_id=?",(listing_id,u['id']))
-        if not cur.rowcount: raise HTTPException(404,'Объявление не найдено')
-    return {'ok':True}
+        cur = con.execute("UPDATE listings SET status='deleted',updated_at=CURRENT_TIMESTAMP WHERE id=? AND owner_id=?", (listing_id, str(user['id'])))
+        if not cur.rowcount: raise HTTPException(404, 'Объявление не найдено')
+    return {'ok': True}
 
-@app.post('/api/favorites/{listing_id}')
-async def toggle_favorite(listing_id:int,request:Request):
-    u=await current_user(request)
+@app.post('/api/orders/{listing_id}')
+async def create_order(listing_id: int, request: Request):
+    user = await current_user(request); uid = str(user['id'])
     with db() as con:
-        exists=con.execute('SELECT 1 FROM listings WHERE id=? AND status=\'active\'',(listing_id,)).fetchone()
-        if not exists: raise HTTPException(404,'Объявление не найдено')
-        old=con.execute('SELECT 1 FROM favorites WHERE user_id=? AND listing_id=?',(u['id'],listing_id)).fetchone()
-        if old: con.execute('DELETE FROM favorites WHERE user_id=? AND listing_id=?',(u['id'],listing_id)); state=False
-        else: con.execute('INSERT INTO favorites(user_id,listing_id) VALUES(?,?)',(u['id'],listing_id)); state=True
-    return {'ok':True,'favorite':state}
+        listing = con.execute("SELECT * FROM listings WHERE id=? AND status='active'", (listing_id,)).fetchone()
+        if not listing: raise HTTPException(404, 'Объявление недоступно')
+        if listing['owner_id'] == uid: raise HTTPException(400, 'Нельзя заказать собственное объявление')
+        cur = con.execute('INSERT INTO orders(listing_id,buyer_id,seller_id) VALUES(?,?,?)', (listing_id, uid, listing['owner_id']))
+    return {'ok': True, 'id': cur.lastrowid, 'message': 'Заявка создана. Оплата в приложении не проводится.'}
 
-@app.get('/api/favorites')
-async def favorites(request:Request):
-    u=await current_user(request)
+@app.get('/api/orders')
+async def get_orders(request: Request):
+    user = await current_user(request); uid = str(user['id'])
     with db() as con:
-        rows=con.execute("SELECT l.*,u.name seller_name,u.username seller_username,1 favorite,CASE WHEN l.owner_id=? THEN 1 ELSE 0 END mine FROM favorites f JOIN listings l ON l.id=f.listing_id JOIN users u ON u.user_id=l.owner_id WHERE f.user_id=? AND l.status='active' ORDER BY f.created_at DESC",(u['id'],u['id'])).fetchall()
+        rows = con.execute('''SELECT o.*, l.title AS listing_title, l.price, l.currency,
+          b.first_name AS buyer_name, s.first_name AS seller_name
+          FROM orders o JOIN listings l ON l.id=o.listing_id
+          JOIN users b ON b.telegram_id=o.buyer_id JOIN users s ON s.telegram_id=o.seller_id
+          WHERE o.buyer_id=? OR o.seller_id=? ORDER BY o.id DESC''', (uid, uid)).fetchall()
     return [dict(r) for r in rows]
 
-class MessageIn(BaseModel):
-    listing_id:int
-    body:str=Field(min_length=1,max_length=1000)
+class OrderStatusIn(BaseModel):
+    status: str
 
-@app.post('/api/messages')
-async def send_message(payload:MessageIn,request:Request):
-    u=await current_user(request)
+@app.patch('/api/orders/{order_id}')
+async def update_order(order_id: int, payload: OrderStatusIn, request: Request):
+    user = await current_user(request); uid = str(user['id'])
+    allowed = {'new', 'accepted', 'in_progress', 'completed', 'cancelled'}
+    if payload.status not in allowed: raise HTTPException(400, 'Недопустимый статус')
     with db() as con:
-        l=con.execute("SELECT owner_id FROM listings WHERE id=? AND status='active'",(payload.listing_id,)).fetchone()
-        if not l: raise HTTPException(404,'Объявление не найдено')
+        order = con.execute('SELECT * FROM orders WHERE id=?', (order_id,)).fetchone()
+        if not order: raise HTTPException(404, 'Заявка не найдена')
+        if uid not in (order['buyer_id'], order['seller_id']) and not is_admin(uid): raise HTTPException(403, 'Нет доступа')
+        if payload.status == 'accepted' and uid != order['seller_id'] and not is_admin(uid): raise HTTPException(403, 'Принять заявку может продавец')
+        if payload.status == 'completed' and uid != order['buyer_id'] and not is_admin(uid): raise HTTPException(403, 'Завершить заявку может покупатель')
+        con.execute('UPDATE orders SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?', (payload.status, order_id))
+    return {'ok': True}
+
+@app.get('/api/admin/summary')
+async def admin_summary(request: Request):
+    user = await current_user(request)
+    if not is_admin(str(user['id'])): raise HTTPException(403, 'Только для администратора')
+    with db() as con:
+        return {'users': con.execute('SELECT COUNT(*) n FROM users').fetchone()['n'],
+                'listings': con.execute("SELECT COUNT(*) n FROM listings WHERE status='active'").fetchone()['n'],
+                'orders': con.execute('SELECT COUNT(*) n FROM orders').fetchone()['n']}
+
+@app.get('/api/admin/listings')
+async def admin_listings(request: Request):
+    user = await current_user(request)
+    if not is_admin(str(user['id'])): raise HTTPException(403, 'Только для администратора')
+    with db() as con:
+        rows = con.execute('''SELECT l.*,u.first_name AS seller_name FROM listings l JOIN users u ON u.telegram_id=l.owner_id
+          WHERE l.status!='deleted' ORDER BY l.id DESC LIMIT 200''').fetchall()
+    return [dict(r) for r in rows]
+
+@app.patch('/api/admin/listings/{listing_id}/hide')
+async def admin_hide_listing(listing_id: int, request: Request):
+    user = await current_user(request)
+    if not is_admin(str(user['id'])): raise HTTPException(403, 'Только для администратора')
+    with db() as con:
+        cur = con.execute("UPDATE listings SET status='hidden',updated_at=CURRENT_TIMESTAMP WHERE id=?", (listing_id,))
+        if not cur.rowcount: raise HTTPException(404, 'Объявление не найдено')
+    return {'ok': True}
+
+
+class ImageIn(BaseModel):
+    data: str = Field(min_length=30, max_length=7_000_000)
+
+@app.post('/api/uploads')
+async def upload_image(payload: ImageIn, request: Request):
+    await current_user(request)
+    match = __import__('re').fullmatch(r'data:image/(jpeg|png|webp);base64,([A-Za-z0-9+/=]+)', payload.data)
+    if not match: raise HTTPException(400, 'Поддерживаются только JPG, PNG и WEBP')
+    raw = base64.b64decode(match.group(2), validate=True)
+    if len(raw) > 4 * 1024 * 1024: raise HTTPException(413, 'Изображение больше 4 МБ')
+    ext = {'jpeg':'jpg','png':'png','webp':'webp'}[match.group(1)]
+    name = secrets.token_hex(16) + '.' + ext
+    (UPLOADS / name).write_bytes(raw)
+    return {'url': '/static/uploads/' + name}
+
+class RoomIn(BaseModel):
+    title: str = Field(min_length=3, max_length=80)
+    description: str = Field(default='', max_length=800)
+
+@app.post('/api/rooms')
+async def create_room(payload: RoomIn, request: Request):
+    u = await current_user(request); uid = str(u['id'])
+    code = secrets.token_urlsafe(7).replace('-', '').replace('_', '')[:9].upper()
+    with db() as con:
+        cur = con.execute('INSERT INTO trade_rooms(code,owner_id,title,description) VALUES(?,?,?,?)', (code,uid,payload.title.strip(),payload.description.strip()))
+        rid = cur.lastrowid
+        con.execute("INSERT INTO room_members(room_id,user_id,role) VALUES(?,?,'owner')", (rid,uid))
+    return {'ok':True,'id':rid,'code':code}
+
+@app.get('/api/rooms')
+async def list_rooms(request: Request, mine: bool = False):
+    u = await current_user(request); uid = str(u['id'])
+    with db() as con:
+        if mine:
+            rows = con.execute('''SELECT r.*,u.first_name owner_name,(SELECT COUNT(*) FROM room_members m WHERE m.room_id=r.id) members
+              FROM trade_rooms r JOIN users u ON u.telegram_id=r.owner_id JOIN room_members rm ON rm.room_id=r.id
+              WHERE rm.user_id=? ORDER BY r.id DESC''',(uid,)).fetchall()
+        else:
+            rows = con.execute('''SELECT r.*,u.first_name owner_name,(SELECT COUNT(*) FROM room_members m WHERE m.room_id=r.id) members
+              FROM trade_rooms r JOIN users u ON u.telegram_id=r.owner_id WHERE r.status='open' ORDER BY r.id DESC LIMIT 100''').fetchall()
+    return [dict(r, mine=(r['owner_id']==uid)) for r in rows]
+
+@app.post('/api/rooms/join/{code}')
+async def join_room(code: str, request: Request):
+    u=await current_user(request); uid=str(u['id'])
+    with db() as con:
+        room=con.execute("SELECT * FROM trade_rooms WHERE code=? AND status='open'",(code.upper(),)).fetchone()
+        if not room: raise HTTPException(404,'Комната не найдена или закрыта')
+        con.execute('INSERT OR IGNORE INTO room_members(room_id,user_id) VALUES(?,?)',(room['id'],uid))
+    return {'ok':True,'id':room['id']}
+
+@app.get('/api/rooms/{room_id}')
+async def room_detail(room_id:int, request:Request):
+    u=await current_user(request); uid=str(u['id'])
+    with db() as con:
+        room=con.execute('''SELECT r.*,u.first_name owner_name FROM trade_rooms r JOIN users u ON u.telegram_id=r.owner_id WHERE r.id=?''',(room_id,)).fetchone()
+        if not room: raise HTTPException(404,'Комната не найдена')
+        member=con.execute('SELECT role FROM room_members WHERE room_id=? AND user_id=?',(room_id,uid)).fetchone()
+        if not member: raise HTTPException(403,'Сначала войдите в комнату по коду')
+        members=con.execute('''SELECT u.first_name,u.username,m.role FROM room_members m JOIN users u ON u.telegram_id=m.user_id WHERE m.room_id=? ORDER BY m.joined_at''',(room_id,)).fetchall()
+        messages=con.execute('''SELECT m.*,u.first_name FROM room_messages m JOIN users u ON u.telegram_id=m.user_id WHERE m.room_id=? ORDER BY m.id DESC LIMIT 100''',(room_id,)).fetchall()
+    return {'room':dict(room),'role':member['role'],'members':[dict(x) for x in members],'messages':[dict(x) for x in reversed(messages)]}
+
+class RoomMessageIn(BaseModel):
+    body: str = Field(min_length=1,max_length=1500)
+
+@app.post('/api/rooms/{room_id}/messages')
+async def room_message(room_id:int,payload:RoomMessageIn,request:Request):
+    u=await current_user(request); uid=str(u['id'])
+    with db() as con:
+        if not con.execute('SELECT 1 FROM room_members WHERE room_id=? AND user_id=?',(room_id,uid)).fetchone(): raise HTTPException(403,'Нет доступа к комнате')
+        con.execute('INSERT INTO room_messages(room_id,user_id,body) VALUES(?,?,?)',(room_id,uid,payload.body.strip()))
+    return {'ok':True}
+
+@app.patch('/api/rooms/{room_id}')
+async def close_room(room_id:int,request:Request):
+    u=await current_user(request); uid=str(u['id'])
+    with db() as con:
+        cur=con.execute("UPDATE trade_rooms SET status='closed' WHERE id=? AND owner_id=?",(room_id,uid))
+        if not cur.rowcount: raise HTTPException(404,'Комната не найдена или вы не владелец')
+    return {'ok':True}не найдено')
         if l['owner_id']==u['id']: raise HTTPException(400,'Нельзя написать самому себе')
         con.execute('INSERT INTO messages(listing_id,sender_id,recipient_id,body) VALUES(?,?,?,?)',(payload.listing_id,u['id'],l['owner_id'],payload.body.strip()))
     return {'ok':True}
