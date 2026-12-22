@@ -1,0 +1,6 @@
+neuro_garant.db
+*.db
+.env
+__pycache__/
+*.pyc
+.venv/
